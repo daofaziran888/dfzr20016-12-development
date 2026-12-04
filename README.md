@@ -79,3 +79,29 @@ npm run dev
 ## 工作台使用
 
 分类器在本机用带标签的反馈样本构建 TF-IDF 向量，按余弦相似度寻找邻近样本。样本不足或类别分数接近时转人工复核，复核记录会进入后续预测。无需模型密钥。
+
+## 待复核咨询视图
+
+低置信度预测会自动开立「低置信接续」复核单，集中在左侧导航的 **待复核咨询**（`/review-queue`）办理，与通用人工复核模块分开：
+
+- 列表分 **仍待领取**（待领取/处理中/已交接）和 **已办结** 两栏，按「首选主题 → 入队时间 → 复核单 id」全序排序、服务端分页，同分钟记录翻页不遗漏、不重复。
+- 同一咨询编号（如 `INQU-0007`）每次低置信接续按轮次递增；相同文本在不同咨询编号下各自独立排队、独立办理。
+- 队列状态机：`待领取 → 处理中 → 已办结`，支持每轮一次「退回队列」和「交班」（处理中 → 已交接 → 他人领取续办）。
+- 接续单必须先「领取」才能保存草稿或提交；非领取人打开会看到单据在谁手里、自己能否提交。已经有人工结论的同一轮单据拒绝任何改判。
+- 新接续单会挂接上一轮已受理判定并预填，可沿用原判定或作为新一轮判定提交。
+- 提交即生成「已确认」训练样本（文本为咨询原文），复核单回写样本编号形成 `咨询编号 → 复核单 → 训练样本` 溯源链；预测结果的 `采用样本` 与 `GET /api/review-queue/trace/{inquiry_id}` 可追溯最终生效判定。
+
+队列专用接口（业务校验都在 `HumanReviewService`，路由层不做判断）：
+
+```text
+GET  /api/review-queue?view=pending|done&topic=&inquiry=&page=&size=
+GET  /api/review-queue/{entry_id}?agent=          # 详情含 可提交/占用提示/办理位置
+POST /api/review-queue/{entry_id}/claim           # 领取
+POST /api/review-queue/{entry_id}/draft           # 保存草稿（不进训练样本）
+POST /api/review-queue/{entry_id}/submit          # 提交复核，办结并生成训练样本
+POST /api/review-queue/{entry_id}/return          # 退回待领取（每轮一次）
+POST /api/review-queue/{entry_id}/handover        # 交班
+GET  /api/review-queue/trace/{inquiry_id}         # 最终生效判定与训练样本追溯
+```
+
+队列接续单不能通过通用 `/api/human_review/{id}/actions` 办理，以免绕过领取/冲突守卫。

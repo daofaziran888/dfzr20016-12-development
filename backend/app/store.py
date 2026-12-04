@@ -10,12 +10,29 @@ import sqlite3
 from app.seed import SEED_ROWS
 
 
+def _db_path() -> Path:
+    """每次连接时动态读取数据库路径。
+
+    测试夹具会按用例切换 WORKBENCH_DB；若路径在 import 时绑定，残留的旧模块单例
+    会持续写入旧库。动态读取后，无论模块对象何时创建，都连接当前环境指向的库。
+    """
+    path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 class Store:
     def __init__(self):
-        self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 保留 path 属性供外部观察，真实连接以 _db_path() 为准。
+        self.path = _db_path()
         self.active = ContextVar("workbench_transaction", default=None)
-        with closing(self.connect()) as db, db:
+        self._ensure_schema(self.connect())
+
+    def connect(self):
+        return sqlite3.connect(_db_path(), timeout=10)
+
+    def _ensure_schema(self, db: sqlite3.Connection) -> None:
+        with closing(db), db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
@@ -26,9 +43,6 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
-
-    def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
     def edit(self, module):

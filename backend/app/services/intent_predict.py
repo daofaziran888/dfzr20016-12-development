@@ -12,7 +12,7 @@ from app.store import store
 
 def _tokenize(text: str) -> Counter:
     """中文按 bigram 切词，英文按单词切词。"""
-    chunks = re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower())
+    chunks = re.findall(r"[㐀-鿿]+|[a-z0-9]+", text.lower())
     tokens: Counter = Counter()
     for chunk in chunks:
         if chunk.isascii() or len(chunk) == 1:
@@ -59,71 +59,75 @@ class IntentPredictService(BaseModuleService):
     ACTION_RULES = {"确认预测": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
-    def predict_intent(self, text: str) -> dict[str, Any]:
-        """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。"""
-        text = text.strip()
-        if len(text) < 2:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+    def _build_examples(self) -> list[tuple[str, str, str]]:
+        """汇总训练样本并标注来源，来源用于复核结论生效后的样本追溯。
 
-        # 收集所有已确认的意图类别及其关键词
-        categories = [
-            row for row in store.rows("category")
-            if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
-        ]
-        if not categories:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+        返回 (类别, 样本文本, 样本来源) 三元组列表。
+        """
+        examples: list[tuple[str, str, str]] = []
 
-        # 收集已确认关键词库
-        keywords = [
-            row for row in store.rows("keyword_lib")
-            if row.get("status") == "已确认"
-        ]
-
-        # 构建类别→关键词映射
+        # 每个类别的关键词作为文档
         cat_keywords: dict[str, list[str]] = {}
-        for cat in categories:
-            cat_name = cat.get("类别名称", "")
-            if cat_name not in cat_keywords:
-                cat_keywords[cat_name] = []
-            kw_set_raw = cat.get("关键词集", "")
-            if kw_set_raw:
-                cat_keywords[cat_name].extend(
-                    [kw.strip() for kw in kw_set_raw.split(",") if kw.strip()]
-                )
-        for kw in keywords:
-            cat_name = kw.get("所属类别", "")
-            if cat_name in cat_keywords:
-                cat_keywords[cat_name].append(kw.get("关键词", ""))
-
-        # 构建训练样本：每个类别的关键词作为文档
-        examples: list[tuple[str, str]] = []
+        for cat in store.rows("category"):
+            if cat.get("status") == "已确认" and cat.get("启用状态") == "已启用":
+                cat_name = cat.get("类别名称", "")
+                cat_keywords.setdefault(cat_name, [])
+                for kw in str(cat.get("关键词集", "")).split(","):
+                    if kw.strip():
+                        cat_keywords[cat_name].append(kw.strip())
+        for kw in store.rows("keyword_lib"):
+            if kw.get("status") == "已确认" and kw.get("所属类别") in cat_keywords:
+                cat_keywords[kw["所属类别"]].append(kw.get("关键词", ""))
         for cat_name, kw_list in cat_keywords.items():
             for kw_text in kw_list:
                 if kw_text:
-                    examples.append((cat_name, kw_text))
+                    examples.append((cat_name, kw_text, f"类别关键词《{kw_text}》"))
 
-        # 添加已确认的标注数据作为训练样本
+        # 已确认的标注数据作为训练样本（含回流样本，标注编号可追溯到复核单）
         for row in store.rows("label_tool"):
             if row.get("status") == "已确认":
                 label = row.get("标注类别")
                 raw_text = row.get("原始文本")
                 if label and raw_text:
-                    examples.append((label, raw_text))
+                    source = row.get("登记编号") or "标注数据"
+                    origin = row.get("来源复核单")
+                    examples.append(
+                        (label, raw_text, f"训练样本 {source}" + (f"（源自 {origin}）" if origin else ""))
+                    )
 
-        # 添加 human_review 已确认的修正记录（反馈回流）
+        # human_review 已确认的修正记录（反馈回流，保留以兼容历史数据）
         for row in store.rows("human_review"):
             if row.get("status") == "已确认":
                 corrected = row.get("人工判定")
                 original_pred = row.get("原预测分类")
                 reason = row.get("修正原因", "")
-                if corrected and original_pred != corrected:
-                    examples.append((corrected, reason))
+                if corrected and original_pred != corrected and reason:
+                    examples.append((corrected, reason, f"复核修正 {row.get('登记编号', '')}"))
 
+        return examples
+
+    def predict_intent(self, text: str) -> dict[str, Any]:
+        """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本与采用样本溯源。"""
+        text = text.strip()
+        if len(text) < 2:
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                    "采用样本": []}
+
+        categories = [
+            row for row in store.rows("category")
+            if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
+        ]
+        if not categories:
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                    "采用样本": []}
+
+        examples = self._build_examples()
         if not examples:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                    "采用样本": []}
 
         # TF-IDF 计算
-        documents = [_tokenize(sample) for _, sample in examples]
+        documents = [_tokenize(sample) for _, sample, _ in examples]
         freq = Counter()
         for doc in documents:
             freq.update(doc)
@@ -132,24 +136,36 @@ class IntentPredictService(BaseModuleService):
         query_vec = _tfidf_vector(_tokenize(text), doc_count, freq)
         doc_vecs = [_tfidf_vector(doc, doc_count, freq) for doc in documents]
 
-        scores: dict[str, tuple[float, str]] = {}
-        for (label, sample), vec in zip(examples, doc_vecs):
+        scores: dict[str, tuple[float, str, str]] = {}
+        for (label, sample, source), vec in zip(examples, doc_vecs):
             sim = _cosine_sim(query_vec, vec)
             if label not in scores or sim > scores[label][0]:
-                scores[label] = (sim, sample)
+                scores[label] = (sim, sample, source)
 
         ranked = sorted(scores, key=lambda lbl: scores[lbl][0], reverse=True)
         if not ranked:
-            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
+            return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True,
+                    "采用样本": []}
 
         best_label = ranked[0]
-        best_score, best_sample = scores[best_label]
+        best_score, best_sample, best_source = scores[best_label]
         runner_up_score = scores[ranked[1]][0] if len(ranked) > 1 else 0.0
 
         # 从阈值配置读取判断标准
         min_conf = _get_threshold("min_confidence", 0.15)
         margin = _get_threshold("confidence_margin", 0.05)
         certain = best_score >= min_conf and best_score - runner_up_score >= margin
+
+        # 真实被采用的样本：按相似度列出前三，含类别、分数与可追溯来源
+        adopted = [
+            {
+                "预测分类": lbl,
+                "相似度": round(scores[lbl][0], 4),
+                "参考样本": scores[lbl][1],
+                "样本来源": scores[lbl][2],
+            }
+            for lbl in ranked[:3]
+        ]
 
         return {
             "预测分类": best_label if certain else f"{best_label}(低置信度)",
@@ -158,6 +174,8 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            "采用样本": adopted,
+            "最佳样本来源": best_source,
         }
 
     def compute_model_stats(self) -> dict[str, Any]:
